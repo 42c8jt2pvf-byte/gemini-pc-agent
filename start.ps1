@@ -191,8 +191,11 @@ function Stop-ProcessesGracefully {
         }
 
     if ($IncludeTunnel) {
+        # Only the agent's own tunnels: quick tunnel (localhost:8767) or the named
+        # tunnel token. Never touch unrelated connectors such as `access ssh`.
         Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue |
-            ForEach-Object { if ($_.ProcessId) { [void]$tunnelPids.Add([int]$_.ProcessId) } }
+            Where-Object { $_.CommandLine -match 'localhost:8767|gemini-agent(-tunnel)?\.token' } |
+            ForEach-Object { [void]$tunnelPids.Add([int]$_.ProcessId) }
     }
 
     # Stop watchdog first so it cannot respawn server.py while it is draining gracefully.
@@ -245,7 +248,7 @@ function Stop-ProcessesGracefully {
 
 function Stop-Agent {
     Write-Output "Stopping Gemini PC Agent..."
-    Stop-ProcessesGracefully -IncludeTunnel -VerboseOutput
+    Stop-ProcessesGracefully -IncludeTunnel:($Mode -eq "cloudflare") -VerboseOutput
 
     if ($Mode -eq "tailscale" -and (Test-Path $TailscaleExe) -and $PythonExe) {
         $tdOut = & $PythonExe (Join-Path $Root "tailscale_manager.py") --teardown --https-port $HttpsPort --target-port $Port --ts-bin $TailscaleExe 2>&1
@@ -458,7 +461,10 @@ if (Test-Path $VenvPython) {
 }
 
 # Stop previous instance ONLY after preflight & Tailscale checks succeed.
-Stop-ProcessesGracefully -IncludeTunnel:($Mode -ne "tailscale")
+# Only tear down the agent's own quick tunnel in cloudflare mode; named tunnels
+# are managed externally (companion + start-tunnel.ps1) and must survive a
+# server restart, otherwise the public entry goes dark.
+Stop-ProcessesGracefully -IncludeTunnel:($Mode -eq "cloudflare")
 
 # --- watchdog ----------------------------------------------------------------
 # Spawned via WMI so it is NOT tied to this script's job object and survives
@@ -466,9 +472,20 @@ Stop-ProcessesGracefully -IncludeTunnel:($Mode -ne "tailscale")
 function Start-Detached {
     param([string]$CommandLine, [string]$WorkingDirectory)
     $cmd = "cmd.exe /c `"pushd `"$WorkingDirectory`" && $CommandLine`""
-    $result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd }
-    if ($result.ReturnValue -ne 0) { throw "WMI process creation failed (code $($result.ReturnValue))" }
-    return $result.ProcessId
+    # WMI Win32_Process.Create gives the cmd wrapper a fresh console, which Windows
+    # Terminal shows as a visible tab and keeps open for the watchdog's lifetime.
+    # WScript.Shell.Run with window style 0 hides that console (same pattern as
+    # companion.vbs / start-tunnel.ps1).
+    $shell = New-Object -ComObject WScript.Shell
+    $null = $shell.Run($cmd, 0, $false)
+    for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Milliseconds 250
+        $real = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -like "*Gemini-PC-Agent*watchdog.py*" } |
+            Sort-Object CreationDate -Descending | Select-Object -First 1
+        if ($real) { return [int]$real.ProcessId }
+    }
+    return 0
 }
 
 $watchdogOut = Join-Path $Logs "watchdog.out.log"
