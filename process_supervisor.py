@@ -21,6 +21,7 @@ import ctypes
 import os
 import signal
 import secrets
+import sys
 import threading
 import time
 from collections import deque
@@ -527,6 +528,20 @@ class ProcessSupervisor:
             argv[-1] = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + argv[-1]
 
         proc_env = dict(env) if env is not None else pos.filter_subprocess_env()
+        # Ensure the agent's own Python interpreter (and Scripts) are reachable as `python`
+        # inside managed subshells even when system PATH does not include Python.
+        py_dir = os.path.dirname(sys.executable) if sys.executable else ""
+        if py_dir and os.path.isdir(py_dir):
+            path_key = next((k for k in proc_env if k.upper() == "PATH"), "PATH")
+            cur_path = proc_env.get(path_key, "")
+            parts = [p for p in cur_path.split(os.pathsep) if p]
+            norm_existing = {os.path.normcase(os.path.normpath(p)) for p in parts}
+            prepend = []
+            for cand in (py_dir, os.path.join(py_dir, "Scripts")):
+                if os.path.isdir(cand) and os.path.normcase(os.path.normpath(cand)) not in norm_existing:
+                    prepend.append(cand)
+            if prepend:
+                proc_env[path_key] = os.pathsep.join(prepend + parts)
         job = _ManagedJob(
             job_id=job_id,
             label=label or command[:60],
