@@ -36,10 +36,14 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 MCP_SERVERS_FILE = BASE_DIR / "mcp_servers.json"
 
 _ID_RE = re.compile(r"^[a-z0-9_]{2,32}$")
-_CACHE_TTL_SEC = 45.0
+# Serve cached tool lists for up to 5 minutes; after that, return stale data
+# immediately and refresh in the background (stale-while-revalidate), so
+# tools/list never blocks a new MCP client session on slow external servers.
+_CACHE_TTL_SEC = 300.0
 _cache_mtime: float = -1.0
 _cache_ts: float = 0.0
 _cached_tools: list[MCPTool] = []
+_refresh_task: "asyncio.Task | None" = None
 
 
 def sanitize_server_id(raw: str) -> str:
@@ -162,35 +166,62 @@ async def discover_server_tools(server_cfg: dict[str, Any], timeout: float = 15.
     return await asyncio.wait_for(_do(), timeout=timeout)
 
 
-async def list_external_tools(*, force_refresh: bool = False) -> list[MCPTool]:
-    """Return cached prefixed tools from all enabled external MCP servers."""
-    global _cache_mtime, _cache_ts, _cached_tools
-
-    mtime = MCP_SERVERS_FILE.stat().st_mtime if MCP_SERVERS_FILE.exists() else 0.0
-    now = time.time()
-    if not force_refresh and mtime == _cache_mtime and (now - _cache_ts) < _CACHE_TTL_SEC:
-        return list(_cached_tools)
+async def _refresh_tools_cache(mtime: float) -> list[MCPTool]:
+    """Discover tools from all enabled servers in parallel and update the cache."""
+    global _refresh_task, _cache_mtime, _cache_ts, _cached_tools
 
     # Phase 0: Default to disabled for security (fail-closed)
     servers = [s for s in load_servers() if s.get("enabled", False)]
     if not servers:
         _cache_mtime = mtime
-        _cache_ts = now
+        _cache_ts = time.time()
         _cached_tools = []
         return []
 
+    results = await asyncio.gather(
+        *(discover_server_tools(srv, timeout=12.0) for srv in servers),
+        return_exceptions=True,
+    )
     gathered: list[MCPTool] = []
-    for srv in servers:
-        try:
-            tools = await discover_server_tools(srv, timeout=12.0)
-            gathered.extend(tools)
-        except Exception as exc:
-            security.audit_log("mcp_bridge_error", f"server={srv.get('id')} err={str(exc)[:140]}")
+    for srv, res in zip(servers, results):
+        if isinstance(res, BaseException):
+            security.audit_log("mcp_bridge_error", f"server={srv.get('id')} err={str(res)[:140]}")
+        else:
+            gathered.extend(res)
 
     _cache_mtime = mtime
-    _cache_ts = now
+    _cache_ts = time.time()
     _cached_tools = gathered
+    _refresh_task = None
     return list(gathered)
+
+
+async def list_external_tools(*, force_refresh: bool = False) -> list[MCPTool]:
+    """Return prefixed tools from all enabled external MCP servers.
+
+    Fast path: the cache is served for TTL seconds. Once it expires, the stale
+    list is returned immediately (never blocking tools/list) and a single
+    background refresh is scheduled. Only a completely cold cache blocks.
+    """
+    global _refresh_task
+
+    mtime = MCP_SERVERS_FILE.stat().st_mtime if MCP_SERVERS_FILE.exists() else 0.0
+    now = time.time()
+    fresh = mtime == _cache_mtime and (now - _cache_ts) < _CACHE_TTL_SEC
+    if fresh and not force_refresh:
+        return list(_cached_tools)
+
+    if _cache_ts > 0 and mtime == _cache_mtime and not force_refresh:
+        # Stale-while-revalidate: hand back what we have, refresh off-thread.
+        if _refresh_task is None or _refresh_task.done():
+            _refresh_task = asyncio.create_task(_refresh_tools_cache(mtime))
+        return list(_cached_tools)
+
+    # Cold cache (or config changed): block, but coalesce concurrent callers
+    # onto a single discovery pass.
+    if _refresh_task is None or _refresh_task.done():
+        _refresh_task = asyncio.create_task(_refresh_tools_cache(mtime))
+    return list(await _refresh_task)
 
 
 def parse_external_tool_name(name: str) -> tuple[str, str] | None:
